@@ -1,0 +1,6 @@
+/target
+/models
+.env
+.DS_Store
+__pycache__
+/bench-data

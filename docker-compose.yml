@@ -1,0 +1,19 @@
+# docker compose up -d, then open http://localhost:8300
+services:
+  ovoz-matn:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-8300}:8300"   # open to this computer only; put an HTTPS proxy in front for others
+    environment:
+      API_KEY: ${API_KEY:-}
+      THREADS: ${THREADS:-4}
+      SCRIPT: ${SCRIPT:-latin}
+      HOME_LANGUAGE: ${HOME_LANGUAGE:-uz}
+    read_only: true
+    tmpfs:
+      - /tmp                             # a recording stays here only while ffmpeg reads it
+    mem_limit: 1g
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
