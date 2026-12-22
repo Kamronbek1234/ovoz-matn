@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ovoz-matn: speech to text</title>
+<style>
+  :root { --bg:#f4f6f4; --card:#fff; --ink:#17201b; --dim:#5d6a62; --line:#d9e0db; --main:#0b6b4b; --on:#fff; --bad:#b3261e; color-scheme:light dark; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111512; --card:#1a201c; --ink:#e8eeea; --dim:#9aa89f; --line:#2d3731; --main:#4fc798; --on:#08150f; --bad:#ff8a80; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:17px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:36px 18px 64px; }
+  h1 { font-size:28px; line-height:1.2; margin:0 0 6px; letter-spacing:-.01em; }
+  p { margin:0; } .dim { color:var(--dim); font-size:15px; }
+  .choices { display:flex; flex-wrap:wrap; gap:14px; margin:26px 0 14px; }
+  label { display:grid; gap:4px; font-size:14px; color:var(--dim); }
+  select, input[type=password] { font:inherit; font-size:16px; color:var(--ink); background:var(--card); border:1px solid var(--line); border-radius:8px; padding:9px 10px; min-width:170px; }
+  .acts { display:flex; flex-wrap:wrap; gap:10px; }
+  button, .file { font:inherit; font-weight:600; min-height:46px; padding:9px 18px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; display:inline-flex; align-items:center; }
+  #talk { background:var(--main); border-color:var(--main); color:var(--on); }
+  #talk.on { background:var(--bad); border-color:var(--bad); }
+  button:disabled, .file.off { opacity:.5; cursor:default; pointer-events:none; }
+  :focus-visible, .file:focus-within { outline:3px solid var(--main); outline-offset:2px; }
+  .file input { position:absolute; opacity:0; width:1px; height:1px; }
+  #state { min-height:26px; margin:16px 0 8px; } #state.bad { color:var(--bad); }
+  #paper { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:18px; min-height:190px; font-size:19px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  #soft { color:var(--dim); }
+  audio { width:100%; margin-top:14px; }
+  .word { cursor:pointer; border-radius:3px; } .word.now { background:color-mix(in srgb, var(--main) 28%, transparent); }
+  .after { display:flex; flex-wrap:wrap; gap:10px; margin-top:12px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Speech to text</h1>
+  <p class="dim">Uzbek, Russian and English. The sound never leaves this server and is not kept.</p>
+  <div class="choices">
+    <label>Language <select id="language"><option value="auto">Find it automatically</option><option value="uz">Uzbek</option><option value="ru">Russian</option><option value="en">English</option></select></label>
+    <label>Uzbek alphabet <select id="script"><option value="latin">Latin (sh, ch, o')</option><option value="new-latin">New Latin (ş, ç, ö)</option><option value="cyrillic">Cyrillic</option><option value="mixed">Latin, Russian words in Cyrillic</option></select></label>
+    <label id="keyBox" hidden>API key <input type="password" id="key" autocomplete="off"></label>
+  </div>
+  <div class="acts">
+    <button id="talk">Speak</button>
+    <span class="file" id="pick"><label for="file" style="color:inherit;font:inherit;cursor:pointer">Choose a file</label><input type="file" id="file" accept="audio/*,video/*"></span>
+  </div>
+  <p id="state" class="dim" role="status">Speak, or drop a file anywhere on the page.</p>
+  <div id="paper" aria-live="polite"><span id="hard"></span><span id="soft"></span></div>
+  <audio id="player" controls hidden></audio>
+  <div class="after" id="after" hidden>
+    <button id="copy">Copy text</button><button id="srt">Subtitles (SRT)</button>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id), NAMES = { uz: "Uzbek", ru: "Russian", en: "English" };
+const ERRORS = { not_sound: "No sound was found in this file.", too_long: "The recording is too long.", too_big: "The file is too big.", busy: "The queue is full. Try again in a moment.", invalid_api_key: "The API key is wrong." };
+let sheet = null, words = [], url = null, mic = null;
+const state = (text, bad) => { $("state").textContent = text; $("state").className = bad ? "bad" : "dim"; };
+const busy = (on) => { $("talk").disabled = on; $("pick").classList.toggle("off", on); $("file").disabled = on; };
+
+fetch("health").then((r) => r.json()).then((h) => { $("keyBox").hidden = !h.key; });
+
+function clean() {
+  $("hard").textContent = $("soft").textContent = ""; $("after").hidden = $("player").hidden = true; words = []; sheet = null;
+  $("player").pause(); if (url) URL.revokeObjectURL(url); url = null;
+}
+const stamp = (t) => { const ms = Math.round(t * 1000), p = (n, k = 2) => String(n).padStart(k, "0"); return `${p(Math.floor(ms / 36e5))}:${p(Math.floor(ms / 6e4) % 60)}:${p(Math.floor(ms / 1000) % 60)},${p(ms % 1000, 3)}`; };
+
+async function send(file) {
+  clean(); busy(true); state("Transcribing…");
+  const form = new FormData();
+  form.append("language", $("language").value); form.append("script", $("script").value); form.append("response_format", "verbose_json"); form.append("file", file);
+  try {
+    const r = await fetch("v1/audio/transcriptions", { method: "POST", body: form, headers: $("key").value ? { Authorization: "Bearer " + $("key").value } : {} });
+    const d = await r.json();
+    if (!r.ok) return state(ERRORS[d.error?.code] ?? d.error?.message ?? "Something went wrong.", true);
+    if (!d.text) return state("No speech was heard in the recording.");
+    let at = 0; // the words inside the finished text, spaces as the server put them
+    for (const w of d.words) {
+      const i = d.text.indexOf(w.word, at); $("hard").append(d.text.slice(at, i));
+      const s = document.createElement("span"); s.className = "word"; s.textContent = w.word; s.onclick = () => { $("player").currentTime = w.start; $("player").play(); };
+      $("hard").append(s); words.push([w.start, w.end, s]); at = i + w.word.length;
+    }
+    sheet = d.segments; $("after").hidden = false; $("srt").hidden = false;
+    url = URL.createObjectURL(file); $("player").src = url; $("player").hidden = false;
+    const langs = [...new Set(d.languages.map((x) => NAMES[x.language]))].join(", ");
+    state(`${langs}. ${Math.round(d.duration)} s of sound transcribed in ${d.processing_seconds.toFixed(1)} s.`);
+  } catch { state("The server cannot be reached.", true); } finally { busy(false); $("file").value = ""; }
+}
+$("file").onchange = (e) => e.target.files[0] && send(e.target.files[0]);
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", (e) => { e.preventDefault(); if (e.dataTransfer.files[0] && !mic && !$("talk").disabled) send(e.dataTransfer.files[0]); });
+$("player").ontimeupdate = () => { const t = $("player").currentTime; for (const [a, b, s] of words) s.classList.toggle("now", t >= a && t < b); };
+
+const TAP = `registerProcessor("tap", class extends AudioWorkletProcessor {
+  constructor() { super(); this.left = []; this.at = 0; }
+  process([input]) {
+    const x = input[0]; if (!x) return true;
+    this.left.push(...x); const step = sampleRate / 16000, out = [];
+    while (this.at + step <= this.left.length) { // the mean of the samples one 16 kHz sample covers
+      let s = 0, n = 0; for (let i = Math.floor(this.at); i < Math.max(Math.floor(this.at + step), Math.floor(this.at) + 1); i++) { s += this.left[i]; n++; }
+      out.push(Math.max(-32768, Math.min(32767, Math.round(s / n * 32767)))); this.at += step;
+    }
+    const used = Math.floor(this.at); this.left.splice(0, used); this.at -= used;
+    if (out.length) { const b = Int16Array.from(out).buffer; this.port.postMessage(b, [b]); }
+    return true;
+  }
+});`;
+
+async function talk() {
+  clean(); busy(true); state("Opening the microphone…");
+  let stream, sound, socket, failed = false;
+  const off = () => { stream?.getTracks().forEach((t) => t.stop()); if (sound && sound.state !== "closed") sound.close(); };
+  try {
+    if (!navigator.mediaDevices) throw new Error("secure");
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    sound = new AudioContext(); await sound.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP], { type: "text/javascript" })));
+    socket = new WebSocket(new URL("v1/live", location.href).href.replace(/^http/, "ws")); socket.binaryType = "arraybuffer";
+    await new Promise((ok, no) => { socket.onopen = ok; socket.onerror = no; });
+  } catch (e) {
+    off(); busy(false);
+    return state(e.message === "secure" ? "The microphone works only on localhost or over HTTPS. You can still send a file." : e.name === "NotAllowedError" ? "The microphone was not allowed." : "The microphone or the server did not open.", true);
+  }
+  socket.send(JSON.stringify({ key: $("key").value, language: $("language").value, script: $("script").value }));
+  const tap = new AudioWorkletNode(sound, "tap"); sound.createMediaStreamSource(stream).connect(tap);
+  let batch = [], size = 0;
+  const flush = () => { if (!size) return; const b = new Uint8Array(size); let i = 0; for (const x of batch) { b.set(new Uint8Array(x), i); i += x.byteLength; } batch = []; size = 0; if (socket.readyState === 1) socket.send(b); };
+  tap.port.onmessage = (e) => { batch.push(e.data); size += e.data.byteLength; if (size >= 6400) flush(); }; // 0.2 s
+  socket.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === "language") state(`Listening: ${NAMES[m.language]}`);
+    if (m.type === "partial") $("soft").textContent = ($("hard").textContent && m.text ? " " : "") + m.text;
+    if (m.type === "final" && m.text) { $("hard").append(($("hard").textContent ? " " : "") + m.text); $("soft").textContent = ""; }
+    if (m.type === "error") { failed = true; state(ERRORS[m.code] ?? m.message, true); }
+  };
+  socket.onclose = () => {
+    off(); mic = null; busy(false); $("talk").textContent = "Speak"; $("talk").classList.remove("on"); $("soft").textContent = "";
+    const said = $("hard").textContent; $("after").hidden = !said; $("srt").hidden = true;
+    if (!failed) state(said ? "Done." : "No speech was heard.");
+  };
+  mic = () => { flush(); if (socket.readyState === 1) socket.send("stop"); off(); busy(true); state("Finishing…"); };
+  $("talk").disabled = false; $("talk").textContent = "Stop"; $("talk").classList.add("on"); state("Speak now…");
+}
+$("talk").onclick = () => (mic ? mic() : talk());
+$("copy").onclick = async () => { try { await navigator.clipboard.writeText($("hard").textContent); state("Text copied."); } catch { state("Copying failed. Select the text instead.", true); } };
+$("srt").onclick = () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([sheet.map((s) => `${s.id + 1}\n${stamp(s.start)} --> ${stamp(s.end)}\n${s.text}\n\n`).join("")], { type: "application/x-subrip" })); a.download = "transcript.srt"; a.click(); };
+</script>
+</body>
+</html>
